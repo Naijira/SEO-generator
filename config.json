@@ -1,0 +1,6 @@
+{
+  "groq_model": "openai/gpt-oss-120b",
+  "test_mode": true,
+  "resume_mode": false,
+  "delay_seconds": 1.0
+}
