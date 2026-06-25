@@ -181,19 +181,31 @@ def get_google_keywords(query: str) -> list:
 def build_fallback_queries(project: dict) -> list:
     """Более широкие запросы на случай если узкие seed-запросы из ANGLE_SEEDS
     ничего не нашли — подсказки работают только для реально вводившихся
-    запросов, и слишком сильные изобретённые фразы вернут пусто."""
+    запросов. ⚠️ все запросы всегда с географией — без этого Yandex на баре́й
+    тиф "краеведческий музей" вернёт музеи из других совсем городов."""
     type_  = project["type"]
     city   = project["city"]
+    region = project["region"]
     return [
         f"{type_} {city}",
         f"сайт {type_}",
         f"разработка сайта {city}",
-        type_,
+        f"{type_} {region}",
     ]
+
+# Большие города РК/Стран 1 и темы которые выскочили как шум в фоллбэке
+# (музей в Петропавловске, театр в Москве и т.д.). Город проекта всегда разрешён.
+_NOISE_CITIES = [
+    "петропавловск", "караганда", "алматы", "астана", "шы́мкент", "павлодар",
+    "се́мей", "костанай", "кызылорда", "же́зказган", "туркестан",
+    "в-оскемения или усть-каме́ногорск", "москва", "минск", "крым",
+    "краснодар", "абакан", "можга", "раздольно", "старокрымск", "пмр",
+]
 
 def collect_keywords(project: dict) -> list:
     angle = project.get("seo_angle", "")
     seeds = ANGLE_SEEDS.get(angle, [f"разработка сайта {project['type']} Казахстан"])
+    own_city = project["city"].lower()
     all_kw = set()
 
     def try_seeds(query_list, limit_per_seed=4):
@@ -205,15 +217,24 @@ def collect_keywords(project: dict) -> list:
             all_kw.update(google_kw[:limit_per_seed])
             time.sleep(DELAY)
 
+    def is_other_city(phrase: str) -> bool:
+        """Отбраковывает подсказки про другие города/регионы —
+        баре́й запрос без контекста возвращает подсказки из разных городов."""
+        p = phrase.lower()
+        for noise in _NOISE_CITIES:
+            if noise in p and noise not in own_city:
+                return True
+        return False
+
     # Попытка 1 — узкие seed-запросы под конкретный угол
     try_seeds(seeds[:3])
 
     # Попытка 2 — если ничего не нашлось, пробуем более широкие реальные запросы
-    clean = [k for k in all_kw if 1 <= len(k.split()) <= 8]
+    clean = [k for k in all_kw if 1 <= len(k.split()) <= 8 and not is_other_city(k)]
     if len(clean) < 3:
         print("    [.] узкие запросы пустые — пробую резервные запросы...")
         try_seeds(build_fallback_queries(project), limit_per_seed=5)
-        clean = [k for k in all_kw if 1 <= len(k.split()) <= 8]
+        clean = [k for k in all_kw if 1 <= len(k.split()) <= 8 and not is_other_city(k)]
 
     return clean[:20]
 
@@ -256,16 +277,63 @@ def safe_parse_json(text: str) -> dict:
     raise ValueError("не удалось распарсить JSON даже с восстановлением")
 
 
+def _normalize_unicode_punctuation(s: str) -> str:
+    """Groq иногда вставляет неразрывный пробел/нестандартные тире между словами.
+    Без этой нормализации строгий фильтр по белому списку просто вырезает
+    эти символы, и слова слипаются вместе ("интернеттв" вместо "интернет-тв")."""
+    # разные тире/дефисы → обычный дефис
+    s = re.sub(r'[\u2010\u2011\u2012\u2015\u2212]', '-', s)
+    # разные неразрывные/узкие пробелы → обычный пробел
+    s = re.sub(r'[\u00A0\u2000-\u200A\u202F\u205F\u3000\uFEFF]', ' ', s)
+    return s
+
+
+_DANGLING_WORDS = {"с","и","в","на","до","от","по","за","из","к","у","о","же","но","или","для","что","как","над","под","при","без","через"}
+
+# Реальный стек TORUS — без этого списка модель выдумывает
+# в abstract правдоподобные но несуществующие бренды.
+TORUS_STACK = "Pano2VR, Agisoft Metashape, Cinema 4D, Insta360, Canon DSLR, Three.js/WebGL/WebXR, PHP/React/Python, Joomla/WordPress, MySQL/Docker/Nginx, Figma, TouchDesigner/Resolume Arena, Unreal Engine/Unity, Flutter, Arduino"
+
 def _truncate_clean(s: str, max_len: int) -> str:
     """Обрезать строку до max_len символов по границе слова —
-    сетка безопасности если модель проигнорировала лимит в промпте."""
+    сетка безопасности если модель проигнорировала лимит в промпте.
+    Дополнительно отрезает висящие предлоги/союзы в конце,
+    иначе получается обрыв типа "...в уральске с"."""
     s = s.strip()
     if len(s) <= max_len:
         return s
     cut = s[:max_len]
     if " " in cut:
         cut = cut[:cut.rfind(" ")]
-    return cut.rstrip(" ,.-—–")
+    cut = cut.rstrip(" ,.-—–")
+    while True:
+        words = cut.split()
+        if len(words) > 1 and words[-1].lower().strip(",.") in _DANGLING_WORDS:
+            cut = " ".join(words[:-1]).rstrip(" ,.-—–")
+        else:
+            break
+    return cut
+
+
+def _truncate_title(s: str, max_len: int) -> str:
+    """Обрезать title так чтобы не потерять суффикс "— TORUS" — обычный
+    _truncate_clean режет всю строку и иногда вырезает сам суффикс вместе с тире."""
+    s = s.strip()
+    suffix = ""
+    base = s
+    for variant in (" — TORUS", " - TORUS", " TORUS"):
+        if s.endswith(variant):
+            suffix = " — TORUS"
+            base = s[:-len(variant)].rstrip()
+            break
+    budget = max_len - len(suffix)
+    if len(base) > budget:
+        base = _truncate_clean(base, budget)
+    result = (base + suffix).strip()
+    # Первая буква всегда заглавная
+    if result:
+        result = result[0].upper() + result[1:]
+    return result
 
 
 def generate_seo(client: Groq, project: dict, keywords: list, max_retries: int = 2) -> dict:
@@ -328,12 +396,25 @@ TORUS сделал (только это!): {services_str}
 2. Услуга + город → используй: {city} и услугу из {services_str}
 3. Конкретная функция → используй: конкретный компонент из {services_str}
 4. Намерение → используй: "заказать [услуга из services_str] Казахстан"
-5. Тип + услуга → используй: {type_} + главная услуга
-6. Технология → используй: конкретный факт из {facts} или технологию
+5. Стоимость/процесс → "стоимость [услуга из services_str]" или "этапы разработки [услуга]"
+6. Специфичная числовая/техническая деталь → используй только измеримую часть {facts}
+   (количество языков, залов, объектов). ⚠️ Два запрета:
+   (a) Никогда не бери из facts фразы про людей/выпускников/посетителей —
+   это достижение клиента, не запрос про услугу TORUS.
+   (b) Если в facts НЕТ точного числа — НИКОГДА не выдумывай своё. Используй
+   только те числа которые буквально названы в facts. Нет точного числа —
+   выбери другой тип запроса из этого списка.
+   Запрещено: выдумать "3 зала", "5 QR-кодов", "10 зон" если этих чисел нет в facts.
 7. Проблема клиента → "как сделать [услуга из services_str] для [{type_}]"
-8. Особенность → уникальная деталь из {facts} или {services_str}
+8. Другой конкретный компонент из {services_str} который ещё не использовался выше.
+   ⚠️ Не изобретай новый компонент которого нет в {services_str} (например "интерактивные карты",
+   "онлайн-бронирование", "платёжные шлюзы" — если их нет в списке услуг). Для типа 8
+   выбирай ровно из того списка услуг который дан выше.
 
-ЗАПРЕЩЕНО перечислять синонимы одной фразы.
+⚠️ Важно: типы 1 и 8 не должны быть просто переставленными местами одних и тех же слов.
+Пример плохого: "сайт школа-лицей" и "школа-лицей сайт" — один и тот же запрос, так нельзя.
+
+Каждая из 8 фраз — разный тип запроса, разные слова, разный смысл.
 
 ═══════════════════════════════════════
 ПРАВИЛО 4 — ABSTRACT (2 предложения для Schema.org)
@@ -343,6 +424,10 @@ TORUS сделал (только это!): {services_str}
 Предложение 1: Что конкретно построил TORUS — перечисли компоненты.
   Формат: "TORUS разработал [тип проекта] для [клиент]: [компонент 1], [компонент 2], [компонент 3]."
 Предложение 2: Техническое или структурное решение которое было ключевым.
+  ⚠️ реальный стек TORUS: {TORUS_STACK}
+  Называй технологию только из этого списка и только если она есть в services_str/{facts}.
+  Никогда не называй Laravel, Node.js, микросервисы, Stripe, Matterport — это НЕ технологии TORUS.
+  Не уверен что подходит — пиши обще ("реализован на веб-стеке агентства") без бренда.
 
 ЗАПРЕЩЕНО в abstract:
 - писать о достижениях клиента ("выпускники поступили в...", "аудитория расширилась")
@@ -416,15 +501,26 @@ TORUS сделал (только это!): {services_str}
             raise ValueError(f"JSON не распарсился после {max_retries + 1} попыток: {last_error}")
 
     # Убрать случайные не-кириллические/не-латинские символы (баг модели)
+    # Сначала нормализовать нестандартные пробелы/тире (иначе слова слибнутся), потом убрать всё постороннее
     for field in ["title", "metaDescription", "keywords", "abstract"]:
         if field in parsed:
+            parsed[field] = _normalize_unicode_punctuation(parsed[field])
             parsed[field] = re.sub(r'[^\u0020-\u007E\u0400-\u04FF\u00C0-\u00FF\n\r\t\-–—.,;:!?()\'"«»…0-9/\\%+]', '', parsed[field])
 
     # Сетка безопасности: title ≤ 60, metaDescription ≤ 160, keywords ровно 8
-    parsed["title"] = _truncate_clean(parsed.get("title", ""), 60)
+    parsed["title"] = _truncate_title(parsed.get("title", ""), 60)
     parsed["metaDescription"] = _truncate_clean(parsed.get("metaDescription", ""), 160)
 
     kw_list = [k.strip() for k in parsed.get("keywords", "").split(",") if k.strip()]
+
+    # Дополнительная защита: вырезать ключи про достижения клиента даже если
+    # промпт-инструкцию модель игнорировала
+    achievement_words = ["выпускник", "поступил", "лауреат", "чемпион", "победител", "посетител", "зритель", "ученик"]
+    before_filter = len(kw_list)
+    kw_list = [k for k in kw_list if not any(w in k.lower() for w in achievement_words)]
+    if len(kw_list) < before_filter:
+        print(f"    [!] вырезано {before_filter - len(kw_list)} keyword(с) про достижение клиента")
+
     if len(kw_list) > 8:
         kw_list = kw_list[:8]
     elif len(kw_list) < 8 and len(kw_list) > 0:
@@ -496,7 +592,7 @@ def main():
                 "ogType":              "website",
                 "inLanguage":          lang,
                 "countryOfOrigin":     "Kazakhstan",
-                "contentLocation":     f"{project['city']}, {project['region']}",
+                "contentLocation":     (project['region'] if project['city'] == project['region'] else f"{project['city']}, {project['region']}"),
                 "isAccessibleForFree": True,
                 "isFamilyFriendly":    True,
                 "publisher_name":      "TORUS.KZ",

@@ -1,6 +1,6 @@
 {
-  "groq_model": "openai/gpt-oss-120b",
-  "test_mode": true,
-  "resume_mode": false,
+  "groq_model": "llama-3.3-70b-versatile",
+  "test_mode": false,
+  "resume_mode": true,
   "delay_seconds": 1.0
 }
